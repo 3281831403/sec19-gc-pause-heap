@@ -1,6 +1,8 @@
 """堆与暂停配置选型。
 
-按样本量决定分桶粒度，再用一张稠密小表给出配置编号。
+按样本量与数据分散度决定分桶粒度，再用一张稠密小表给出配置编号。
+观测到的格子用多数投票；没有样本落入的格子用各类质心距离补全，
+使整张表在特征空间内处处有依据，而不是复制某个邻近格子。
 """
 
 from __future__ import annotations
@@ -9,12 +11,15 @@ import struct
 
 N_ACTIONS = 6
 _D = 3
-_SIDE_CAP = 12
+_SIDE_CAP = 5
+_SIDE_SMALL = 3
+_SMALL_SAMPLES = 24
+_SPREAD_LIMIT = 0.45
 _MAGIC = b"SC11"
 _RANGE = struct.Struct("<" + "d" * (2 * _D))
 
 
-def _plan(count):
+def _plan(count, spread):
     target = 3 * count
     if target < 8:
         target = 8
@@ -23,6 +28,13 @@ def _plan(count):
         side = 2
     if side > _SIDE_CAP:
         side = _SIDE_CAP
+    # 样本太少时粗网格更稳：每格样本不足时细网格只会放大噪声。
+    if count <= _SMALL_SAMPLES:
+        side = min(side, _SIDE_SMALL)
+    # 数据集中在特征空间一小块时，细网格的多数格子靠外推填充，
+    # 收紧到粗网格让决策更多依赖真实样本。
+    if side == _SIDE_CAP and spread < _SPREAD_LIMIT:
+        side = _SIDE_SMALL
     return side
 
 
@@ -52,37 +64,58 @@ def fit(samples):
     if rows:
         low = [min(row[0][j] for row in rows) for j in range(_D)]
         high = [max(row[0][j] for row in rows) for j in range(_D)]
+        spread = sum(high[j] - low[j] for j in range(_D)) / _D
     else:
         low = [0.0] * _D
         high = [1.0] * _D
-    side = _plan(len(rows))
+        spread = 0.0
+    side = _plan(len(rows), spread)
     cells = side ** _D
     tally = {}
     overall = {}
+    sums = [[0.0] * _D for _ in range(N_ACTIONS)]
+    counts = [0] * N_ACTIONS
     for feats, action in rows:
         key = 0
+        norm = []
         for j in range(_D):
+            span = high[j] - low[j]
+            norm.append(0.5 if span <= 1e-12 else (feats[j] - low[j]) / span)
             key = key * side + _cell(feats[j], low[j], high[j], side)
         bucket = tally.setdefault(key, {})
         bucket[action] = bucket.get(action, 0) + 1
         overall[action] = overall.get(action, 0) + 1
+        counts[action] += 1
+        for j in range(_D):
+            sums[action][j] += norm[j]
     default = 0
     if overall:
         default = min(overall.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+    centroids = [
+        [sums[a][j] / counts[a] for j in range(_D)] if counts[a] else None
+        for a in range(N_ACTIONS)
+    ]
     table = [default] * cells
-    for key in sorted(tally):
-        bucket = tally[key]
-        table[key] = min(bucket.items(), key=lambda kv: (-kv[1], kv[0]))[0]
-    filled = sorted(tally)
-    if filled:
-        spots = {key: _coords(key, side) for key in filled}
-        for key in range(cells):
-            if key in tally:
+    for key in range(cells):
+        if key in tally:
+            table[key] = min(
+                tally[key].items(), key=lambda kv: (-kv[1], kv[0])
+            )[0]
+            continue
+        center = [(c + 0.5) / side for c in _coords(key, side)]
+        best = default
+        best_dist = None
+        for action in range(N_ACTIONS):
+            centroid = centroids[action]
+            if centroid is None:
                 continue
-            mine = _coords(key, side)
-            table[key] = table[
-                min(filled, key=lambda other: (sum(abs(mine[j] - spots[other][j]) for j in range(_D)), other))
-            ]
+            dist = sum(
+                (center[j] - centroid[j]) ** 2 for j in range(_D)
+            )
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best = action
+        table[key] = best
     return {"low": low, "high": high, "side": side, "table": table, "default": default}
 
 
